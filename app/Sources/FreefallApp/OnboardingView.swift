@@ -252,9 +252,9 @@ struct OnboardingView: View {
     // MARK: - Art
 
     struct Chip { let name: String; let x: CGFloat; let y: CGFloat }
-    static let chips = [Chip(name: "OpenRouter", x: -150, y: -24), Chip(name: "OpenAI", x: -55, y: 14),
-                        Chip(name: "Anthropic", x: 55, y: -24), Chip(name: "Gemini", x: 150, y: 14),
-                        Chip(name: "Local", x: 0, y: -56)]
+    static let chips = [Chip(name: "OpenRouter", x: -175, y: -16), Chip(name: "OpenAI", x: -90, y: 20),
+                        Chip(name: "Local", x: -65, y: -54), Chip(name: "DeepSeek", x: 65, y: -54),
+                        Chip(name: "Anthropic", x: 175, y: -16), Chip(name: "Gemini", x: 90, y: 20)]
 
     func providerChip(_ name: String, x: CGFloat, y: CGFloat) -> some View {
         let on = name == chosen.name

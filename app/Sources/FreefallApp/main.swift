@@ -59,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             state: state, openSettings: { [weak self] in self?.show("settings") }, openHistory: { [weak self] in self?.show("history") }))
 
         state.overlay.model.visible = state.showBuddy
+        state.overlay.model.hideWhenIdle = state.hideBuddyWhenIdle
         state.overlay.model.followPointer = state.followCursor
         state.overlay.show()
         labelObserver = state.$label.sink { [weak self] s in
@@ -66,10 +67,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             self?.statusItem?.button?.setAccessibilityLabel(s == .idle ? "Freefall" : "Freefall, \(s.word)")
         }
 
-        hotkey = Hotkey(keyCode: UInt32(kVK_Space), modifiers: UInt32(controlKey),
-                        down: { [weak self] in self?.state.startListening() },
-                        up: { [weak self] in self?.state.stopListening() })
+        installHotkey(state.talkHotkey)
+        state.onTalkHotkeyChanged = { [weak self] preset in self?.installHotkey(preset) }
         if !state.onboarded { show("onboarding") } else { state.connect() }
+    }
+
+    func installHotkey(_ preset: TalkHotkeyPreset) {
+        hotkey = nil
+        hotkey = Hotkey.make(preset: preset,
+                             down: { [weak self] in self?.state.toggleLive() },
+                             up: {})
     }
 
     func applicationWillTerminate(_ n: Notification) {
@@ -169,10 +176,25 @@ enum StatusIcon {
 final class Hotkey {
     var ref: EventHotKeyRef?
     var handler: EventHandlerRef?
+    let label: String
     let down: () -> Void
     let up: () -> Void
 
-    init(keyCode: UInt32, modifiers: UInt32, down: @escaping () -> Void, up: @escaping () -> Void) {
+    static func make(preset: TalkHotkeyPreset, down: @escaping () -> Void, up: @escaping () -> Void) -> Hotkey? {
+        let mods: UInt32
+        switch preset {
+        case .ctrlShiftSpace: mods = UInt32(controlKey | shiftKey)
+        case .optShiftSpace: mods = UInt32(optionKey | shiftKey)
+        case .cmdShiftSpace: mods = UInt32(cmdKey | shiftKey)
+        case .ctrlSpace: mods = UInt32(controlKey)
+        case .optSpace: mods = UInt32(optionKey)
+        case .off: return nil
+        }
+        return Hotkey(keyCode: UInt32(kVK_Space), modifiers: mods, label: preset.rawValue, down: down, up: up)
+    }
+
+    init(keyCode: UInt32, modifiers: UInt32, label: String = "⌃⇧Space", down: @escaping () -> Void, up: @escaping () -> Void) {
+        self.label = label
         self.down = down
         self.up = up
         var types = [EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
@@ -184,7 +206,9 @@ final class Hotkey {
             if GetEventKind(event) == UInt32(kEventHotKeyPressed) { hk.down() } else { hk.up() }
             return noErr
         }, 2, &types, me, &handler)
-        RegisterEventHotKey(keyCode, modifiers, EventHotKeyID(signature: OSType(0x4646_4C4C), id: 1), GetApplicationEventTarget(), 0, &ref)
+        var r: EventHotKeyRef?
+        let status = RegisterEventHotKey(keyCode, modifiers, EventHotKeyID(signature: OSType(0x4646_4C4C), id: 1), GetApplicationEventTarget(), 0, &r)
+        if status == noErr { ref = r }
     }
 
     deinit {

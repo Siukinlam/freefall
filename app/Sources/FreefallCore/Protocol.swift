@@ -122,13 +122,25 @@ public struct SessionCreate: Codable, Equatable, Sendable {
 /// the offline fake stay reachable from `freefall-client` for development only.
 public enum LiveProviders {
     public static let appDefault = "gemini-live:gemini-4-live"
-    public static let appVendors: Set<String> = ["gemini-live", "gemini", "openai-realtime", "realtime", "openai"]
+    public static let appVendors: Set<String> = [
+        "gemini-live", "gemini", "openai-realtime", "realtime", "openai", "deepseek-live", "deepseek",
+    ]
 
     /// `spec` when the app may use it, else the default.
     public static func forApp(_ spec: String?) -> String {
         guard let s = spec, let vendor = s.split(separator: ":").first.map(String.init),
               appVendors.contains(vendor.lowercased()) else { return appDefault }
         return s
+    }
+
+    /// Effective live provider for the user's selected planner provider.
+    /// When DeepSeek is selected, Live uses DeepSeek (ASR + vision + TTS) with DEEPSEEK_API_KEY.
+    public static func forSelection(_ configured: String?, provider: String, model: String) -> String {
+        if provider.lowercased() == "deepseek" {
+            let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
+            return "deepseek-live:\(m.isEmpty ? "deepseek-flash" : m)"
+        }
+        return forApp(configured)
     }
 }
 

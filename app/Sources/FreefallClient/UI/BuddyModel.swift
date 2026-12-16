@@ -80,7 +80,15 @@ public final class BuddyModel: ObservableObject {
     @Published public var micLevel: Double = 0
     @Published public var ink: [Ink] = []
     @Published public var visible = true
+    @Published public var hideWhenIdle = true
     @Published public private(set) var burstStart: Double?
+
+    /// Whether the buddy and its speech/label chrome should currently be drawn.
+    public var isShown: Bool {
+        guard visible else { return false }
+        if !hideWhenIdle { return true }
+        return state != .idle || bubble != nil || confirm != nil || flight != nil
+    }
     @Published public private(set) var ripple: (point: CGPoint, time: Double)? {
         didSet {}
     }
@@ -125,6 +133,7 @@ public final class BuddyModel: ObservableObject {
         errorStart = s == .error ? Self.now : nil
         if s == .done { burstStart = Self.now }
         stateReset = (s == .error || s == .done) ? Self.now + 4 : nil
+        if s == .idle, bubble?.style == .transcript { bubble = nil }
         if s != .waiting { confirm = nil }
     }
 
@@ -205,7 +214,7 @@ public final class BuddyModel: ObservableObject {
                 p.scale = 1
                 clickRipple(at: f.end)
             }
-        } else if followPointer && state != .working && state != .waiting {
+        } else if (followPointer || !isShown) && state != .working && state != .waiting {
             // Critically-damped-ish spring toward pointer + rest offset.
             let target = CGPoint(x: pointer.x + Theme.Buddy.restOffset.width, y: pointer.y + Theme.Buddy.restOffset.height)
             let k = 120.0, damp = 2 * sqrt(k) * 0.72

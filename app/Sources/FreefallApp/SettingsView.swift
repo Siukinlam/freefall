@@ -77,7 +77,8 @@ struct SettingsView: View {
                     Text("Careful waits for the screen to settle after every step.").font(T.callout).foregroundStyle(P.ink2)
                 }
                 Toggle("Show the buddy", isOn: $state.showBuddy)
-                Toggle("Follow my cursor when idle", isOn: $state.followCursor)
+                Toggle("Hide buddy when idle", isOn: $state.hideBuddyWhenIdle)
+                Toggle("Follow my cursor", isOn: $state.followCursor)
             }
             safetySection
             brainSection
@@ -195,6 +196,7 @@ struct SettingsView: View {
             Section(header: FormHeader("Permissions")) {
                 permissionRow("Screen Recording", CGPreflightScreenCaptureAccess(), "Privacy_ScreenCapture")
                 permissionRow("Accessibility", AXIsProcessTrusted(), "Privacy_Accessibility")
+                permissionRow("Input Monitoring", CGPreflightListenEventAccess(), "Privacy_ListenEvent")
                 permissionRow("Microphone", MicStreamer.permission == .authorized, "Privacy_Microphone")
             }
         }
@@ -212,7 +214,16 @@ struct SettingsView: View {
     var shortcuts: some View {
         Form {
             Section(header: FormHeader("Keys")) {
-                LabeledContent("Push to talk") { Keycap(text: "⌃Space") }
+                LabeledContent("Toggle Live") {
+                    Picker("", selection: $state.talkHotkey) {
+                        ForEach(TalkHotkeyPreset.allCases) { preset in
+                            Text(preset.rawValue).tag(preset)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 120)
+                }
+                Text("Tap once to start Live voice + screen mode; tap again (or Esc twice) to stop. Defaults to ⌃⇧Space to avoid ⌃Space input switching and ⌥Space Skydive.").font(T.callout).foregroundStyle(P.ink2)
                 LabeledContent("Stop everything") { Keycap(text: "Esc Esc") }
                 LabeledContent("Confirm / cancel") { HStack { Keycap(text: "Return"); Keycap(text: "Esc") } }
             }

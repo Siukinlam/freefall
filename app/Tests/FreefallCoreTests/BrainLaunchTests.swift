@@ -9,7 +9,9 @@ import Testing
         #expect(BrainLaunch.spec(provider: "Local", model: "llava") == "ollama:llava")
         #expect(BrainLaunch.spec(provider: "Demo", model: "") == "fake:demo")
         #expect(BrainLaunch.spec(provider: "openai", model: "gpt-6-luna") == "openai:gpt-6-luna")
-        #expect(BrainLaunch.keyAccounts == ["OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"])
+        #expect(BrainLaunch.spec(provider: "DeepSeek", model: "") == "deepseek:deepseek-flash")
+        #expect(BrainLaunch.spec(provider: "DeepSeek", model: "deepseek-flash") == "deepseek:deepseek-flash")
+        #expect(BrainLaunch.keyAccounts == ["OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "DEEPSEEK_API_KEY"])
         #expect(BrainLaunch.provider(named: "Demo").keyAccount == nil)
     }
 
@@ -18,6 +20,10 @@ import Testing
             == ["OPENROUTER_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY"])
         #expect(BrainLaunch.brainKeyAccounts(provider: "Anthropic", liveProvider: "openai-realtime:gpt-realtime")
             == ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"])
+        #expect(BrainLaunch.brainKeyAccounts(provider: "DeepSeek", liveProvider: "gemini-live:gemini-4-live")
+            == ["DEEPSEEK_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY"])
+        #expect(BrainLaunch.brainKeyAccounts(provider: "DeepSeek", liveProvider: "deepseek-live:deepseek-flash")
+            == ["DEEPSEEK_API_KEY", "OPENAI_API_KEY"])
         #expect(BrainLaunch.brainKeyAccounts(provider: "Demo", liveProvider: "gemini-live:x") == ["GEMINI_API_KEY", "OPENAI_API_KEY"])
         #expect(!BrainLaunch.brainKeyAccounts(provider: "OpenAI", liveProvider: "openai:x").contains("OPENROUTER_API_KEY"))
     }

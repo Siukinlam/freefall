@@ -40,6 +40,11 @@ import Testing
         #expect(LiveProviders.forApp(nil) == LiveProviders.appDefault)
         #expect(LiveProviders.forApp("openai-realtime:gpt-realtime-2.1") == "openai-realtime:gpt-realtime-2.1")
         #expect(LiveProviders.forApp("gemini-live:gemini-4-live") == "gemini-live:gemini-4-live")
+        #expect(LiveProviders.forApp("deepseek-live:deepseek-flash") == "deepseek-live:deepseek-flash")
+        #expect(LiveProviders.forApp("deepseek:deepseek-flash") == "deepseek:deepseek-flash")
+        #expect(LiveProviders.forSelection("gemini-live:gemini-4-live", provider: "DeepSeek", model: "") == "deepseek-live:deepseek-flash")
+        #expect(LiveProviders.forSelection("gemini-live:gemini-4-live", provider: "DeepSeek", model: "deepseek-flash") == "deepseek-live:deepseek-flash")
+        #expect(LiveProviders.forSelection("gemini-live:gemini-4-live", provider: "OpenAI", model: "gpt-6-luna") == "gemini-live:gemini-4-live")
     }
 
     @Test func sessionCreateAdvertisesLiveCapabilities() throws {

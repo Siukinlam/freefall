@@ -29,7 +29,7 @@ ALL_OK = [("Screen Recording", "ok", ""), ("Input Monitoring", "ok", ""), ("Post
 
 def _clear_keys(monkeypatch):
     for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
-                 "OPENROUTER_API_KEY", "TYPESAFE_API_KEY"):
+                 "DEEPSEEK_API_KEY", "OPENROUTER_API_KEY", "TYPESAFE_API_KEY"):
         monkeypatch.delenv(name, raising=False)
 
 

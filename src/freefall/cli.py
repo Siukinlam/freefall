@@ -16,6 +16,7 @@ DEFAULT_PING_MODELS = {
     "openai": "openai:gpt-6-luna",
     "anthropic": "anthropic:claude-haiku-5-5",
     "gemini": "gemini:gemini-3.1-flash-lite",
+    "deepseek": "deepseek:deepseek-flash",
     "openrouter": "openrouter:google/gemini-3.1-flash-lite",
 }
 
@@ -163,14 +164,14 @@ async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
 
 
 KEY_ENV_FOR = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY",
-               "openrouter": "OPENROUTER_API_KEY"}
+               "deepseek": "DEEPSEEK_API_KEY", "openrouter": "OPENROUTER_API_KEY"}
 
 # Freefall.app: provider names in Settings -> brain vendor. Keys live in the
 # login Keychain (service ai.freefall.app, account = env var name) and reach
 # only the brain the app starts, as that process's environment.
 APP_ID = "ai.freefall.app"
 APP_PROVIDERS = {"openrouter": "openrouter", "openai": "openai", "anthropic": "anthropic", "gemini": "gemini",
-                 "local": "ollama", "demo": "fake"}
+                 "deepseek": "deepseek", "local": "ollama", "demo": "fake"}
 # Set by Freefall.app on the brain it starts: the key env var names it supplied
 # from the Keychain (names only, never values). Present = the app started us.
 APP_KEYS_ENV = "FREEFALL_APP_KEYS"
@@ -343,7 +344,7 @@ def cmd_doctor(args) -> int:
     except Exception as exc:
         print(f"\nDisplays: error {exc}")
     print("\nProvider keys (env var names only, values never printed):")
-    for vendor in ("openai", "anthropic", "gemini", "openrouter", "openai-compatible", "typesafe", "deepgram"):
+    for vendor in ("openai", "anthropic", "gemini", "deepseek", "openrouter", "openai-compatible", "typesafe", "deepgram"):
         src = cfg.api_key_source(vendor)
         status = f"found in ${src}" if src else "missing (" + " | ".join(cfg.key_envs.get(vendor, [])) + ")"
         print(f"  {vendor:<18} {status}")
@@ -520,9 +521,9 @@ async def _run_async(args, cfg: Config) -> int:
 async def _voice_start(args, cfg: Config, decider, brain, out):
     """Start the voice pipeline; return the first utterance addressed to us
     (possibly a partial, before the user finished speaking)."""
-    from .audio import VoicePipeline, make_stt, mic_chunks, wav_chunks
+    from .audio import VoicePipeline, make_stt, mic_chunks, resolve_stt, wav_chunks
 
-    stt = make_stt(cfg.stt, cfg)
+    stt = make_stt(resolve_stt(cfg), cfg)
     first: asyncio.Future = asyncio.get_running_loop().create_future()
 
     def on_intent(text: str) -> None:

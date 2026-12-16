@@ -185,3 +185,40 @@ def test_gemini_stt_mocked(monkeypatch):
     assert seen["url"].endswith("/models/gemini-3.5-flash-lite:generateContent")
     assert seen["key"] == "test-key"
     assert seen["mime"] == "audio/wav"
+
+
+def test_deepseek_stt_mocked_and_resolve(monkeypatch):
+    from unittest.mock import patch
+
+    import httpx
+
+    from freefall.audio import stt as stt_mod
+    from freefall.config import Config
+
+    for env in ("OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "DEEPSEEK_API_KEY"):
+        monkeypatch.delenv(env, raising=False)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "ds-test-key")
+    cfg = Config(provider="deepseek:deepseek-flash")
+    assert stt_mod.resolve_stt(cfg) == "deepseek:deepseek-asr"
+
+    seen = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen["url"] = str(req.url)
+        seen["auth"] = req.headers.get("authorization")
+        seen["ctype"] = req.headers.get("content-type", "")
+        seen["has_riff"] = b"RIFF" in req.content
+        return httpx.Response(200, json={"request_id": "r1", "text": "打开设置", "duration_ms": 120})
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        with patch.object(stt_mod, "client", return_value=mock_client):
+            rec = stt_mod.make_stt("deepseek:deepseek-asr", cfg)
+            text = asyncio.run(rec.transcribe(tone(0.1), RATE))
+    finally:
+        asyncio.run(mock_client.aclose())
+
+    assert text == "打开设置"
+    assert seen["url"] == "https://api.deepseek.com/v1/tools/asr"
+    assert seen["auth"] == "Bearer ds-test-key"
+    assert "multipart/form-data" in seen["ctype"] and seen["has_riff"]

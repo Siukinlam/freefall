@@ -349,3 +349,264 @@ def test_make_backend_specs():
         assert "unknown live provider" in str(exc)
     else:
         raise AssertionError
+
+
+def test_deepseek_live_end_to_end_asr_tools_and_tts(monkeypatch):
+    from unittest.mock import patch
+
+    import httpx
+
+    from freefall.audio import stt as stt_mod
+    from freefall.live import deepseek as ds_live
+
+    for env in ("OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        monkeypatch.delenv(env, raising=False)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "ds-live-key")
+
+    calls = []
+    chat_turn = {"n": 0}
+    pcm_reply = b"\x01\x02" * 600  # 1200 bytes even PCM16
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls.append(req.url.path)
+        assert req.headers.get("authorization") == "Bearer ds-live-key"
+        if req.url.path.endswith("/tools/asr"):
+            return httpx.Response(200, json={"request_id": "a1", "text": "click the search field", "duration_ms": 500})
+        if req.url.path.endswith("/chat/completions"):
+            body = json.loads(req.content)
+            chat_turn["n"] += 1
+            if chat_turn["n"] == 1:
+                assert body["model"] == "deepseek-flash"
+                assert body["thinking"] == {"type": "disabled"}
+                assert any(
+                    isinstance(m.get("content"), list)
+                    and any(p.get("type") == "image_url" for p in m["content"])
+                    for m in body["messages"]
+                )
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "tool_calls": [
+                                        {
+                                            "id": "call_ds_1",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "act",
+                                                "arguments": json.dumps({"lines": ['click @"search field"']}),
+                                            },
+                                        }
+                                    ],
+                                }
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 120, "completion_tokens": 18},
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"role": "assistant", "content": "Clicked the search field."}}],
+                    "usage": {"prompt_tokens": 160, "completion_tokens": 9},
+                },
+            )
+        if req.url.path.endswith("/tools/tts"):
+            body = json.loads(req.content)
+            assert body["format"] == "pcm" and body["text"] == "Clicked the search field."
+            return httpx.Response(200, content=pcm_reply, headers={"content-type": "audio/pcm"})
+        return httpx.Response(404)
+
+    class WS:
+        def __init__(self, session_ref):
+            self.s = session_ref
+            self.text_events = []
+            self.media_frames = []
+
+        async def send(self, m):
+            if isinstance(m, bytes):
+                self.media_frames.append(m)
+            else:
+                ev = json.loads(m)
+                self.text_events.append(ev)
+                if ev.get("type") == "computer.commands":
+                    for cmd in ev["data"].get("cmds", []):
+                        self.s.resolve(cmd["cmd_id"], {"cmd_id": cmd["cmd_id"], "ok": True, "at": 0.0})
+
+    async def run():
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        cfg = Config(provider="deepseek:deepseek-flash", decider="local", live_silence_ms=200)
+        s = Session(cfg)
+        s.ws, s.local = WS(s), False
+        s.mode, s.modes, s.capabilities = "dry-run", {"dry-run"}, {"ax.query", "live", "voice.out"}
+        s.ring.push(Frame(jpeg(), 1280, 831, 0.0, seq=1), seq=1)
+
+        async def ax_query():
+            return FIXTURE
+
+        s.ax_query = ax_query
+        try:
+            with patch.object(ds_live, "client", return_value=mock_client), patch.object(
+                stt_mod, "client", return_value=mock_client
+            ):
+                # Default gemini-live auto-routes to deepseek-live when only DEEPSEEK_API_KEY is present
+                await s.live_start("gemini-live:gemini-4-live")
+                assert s.live is not None
+                assert s.live.backend.name == "deepseek-live:deepseek-flash"
+                assert s.live.resolver.grounder is not None
+                assert s.live.resolver.grounder.name == "deepseek:deepseek-flash"
+
+                # Feed a frame and one spoken utterance + trailing silence
+                await asyncio.sleep(0.05)
+                for chunk in (tone(0.3), silence(0.35)):
+                    for i in range(0, len(chunk), 1920):
+                        s.media(bytes([2]) + b"\0" * 12 + chunk[i : i + 1920])
+                    await asyncio.sleep(0.02)
+
+                for _ in range(100):
+                    if any(
+                        e.get("type") == "live.transcript"
+                        and e.get("data", {}).get("role") == "agent"
+                        and e.get("data", {}).get("final")
+                        for e in s.ws.text_events
+                    ):
+                        break
+                    await asyncio.sleep(0.03)
+                await s.live_stop()
+                return s.ws.text_events, s.ws.media_frames, s.live
+        finally:
+            await mock_client.aclose()
+
+    events, media, live_after = asyncio.run(run())
+    assert live_after is None
+    assert calls.count("/v1/tools/asr") == 1
+    assert calls.count("/v1/chat/completions") == 2
+    assert calls.count("/v1/tools/tts") == 1
+    assert any(e["type"] == "live.transcript" and e["data"]["role"] == "user" and e["data"]["text"] == "click the search field" for e in events)
+    assert any(e["type"] == "live.transcript" and e["data"]["role"] == "agent" and "Clicked" in e["data"]["text"] for e in events)
+    # Kind 3 (voice) PCM audio streamed back to client
+    voice_bytes = b"".join(m[13:] for m in media if m[:1] == b"\x03")
+    assert voice_bytes == pcm_reply
+
+
+def test_live_start_missing_key_emits_error_without_raising(monkeypatch):
+    for env in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY"):
+        monkeypatch.delenv(env, raising=False)
+
+    class WS:
+        def __init__(self):
+            self.sent = []
+
+        async def send(self, m):
+            self.sent.append(json.loads(m))
+
+    async def run():
+        s = Session(Config(provider="deepseek:deepseek-flash", decider="local"))
+        s.ws, s.local = WS(), False
+        await s.live_start("deepseek-live:deepseek-flash")
+        return s.live, s.ws.sent
+
+    live, sent = asyncio.run(run())
+    assert live is None
+    assert sent and sent[-1]["type"] == "live.state"
+    assert sent[-1]["data"]["on"] is False
+    assert "DEEPSEEK_API_KEY" in sent[-1]["data"]["error"]
+
+
+def test_deepseek_live_multi_turn_and_retoggle_and_tool_sanitization(monkeypatch):
+    from unittest.mock import patch
+
+    import httpx
+
+    from freefall.audio import stt as stt_mod
+    from freefall.live import deepseek as ds_live
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "ds-multi-key")
+
+    # 1. Interrupted tool_call sanitization prevents HTTP 400 on subsequent turn
+    bad_hist = [
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "orphan_1", "type": "function", "function": {"name": "act", "arguments": "{}"}}]},
+        {"role": "user", "content": "second"},
+    ]
+    cleaned = ds_live._sanitize_tool_history(bad_hist)
+    assert [m["role"] for m in cleaned] == ["user", "user"]
+
+    # 2. Multi-turn inside one Live session + stop + restart Live again
+    asr_n = {"n": 0}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/tools/asr"):
+            asr_n["n"] += 1
+            return httpx.Response(200, json={"request_id": f"r{asr_n['n']}", "text": f"turn {asr_n['n']}", "duration_ms": 200})
+        if req.url.path.endswith("/chat/completions"):
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"role": "assistant", "content": f"reply {asr_n['n']}"}}]},
+            )
+        if req.url.path.endswith("/tools/tts"):
+            return httpx.Response(200, content=b"\x01\x00" * 100, headers={"content-type": "audio/pcm"})
+        return httpx.Response(404)
+
+    class WS:
+        def __init__(self):
+            self.events = []
+
+        async def send(self, m):
+            if isinstance(m, str):
+                self.events.append(json.loads(m))
+
+    async def speak_once(s):
+        for chunk in (tone(0.25), silence(0.35)):
+            for i in range(0, len(chunk), 1920):
+                s.media(bytes([2]) + b"\0" * 12 + chunk[i : i + 1920])
+            await asyncio.sleep(0.01)
+
+    async def wait_agent_count(ws, target):
+        for _ in range(100):
+            finals = [
+                e["data"]["text"]
+                for e in ws.events
+                if e.get("type") == "live.transcript" and e["data"].get("role") == "agent" and e["data"].get("final")
+            ]
+            if len(finals) >= target:
+                return finals
+            await asyncio.sleep(0.02)
+        return []
+
+    async def run():
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        cfg = Config(provider="deepseek:deepseek-flash", decider="local", live_silence_ms=180)
+        s = Session(cfg)
+        s.ws, s.local = WS(), False
+        s.mode, s.modes, s.capabilities = "dry-run", {"dry-run"}, {"ax.query", "live", "voice.out"}
+        s.ring.push(Frame(jpeg(), 1280, 831, 0.0, seq=1), seq=1)
+        try:
+            with patch.object(ds_live, "client", return_value=mock_client), patch.object(
+                stt_mod, "client", return_value=mock_client
+            ):
+                # Session 1: two back-to-back turns
+                await s.live_start("deepseek-live:deepseek-flash")
+                await speak_once(s)
+                f1 = await wait_agent_count(s.ws, 1)
+                await asyncio.sleep(0.35)  # wait past brief TTS tail
+                await speak_once(s)
+                f2 = await wait_agent_count(s.ws, 2)
+                await s.live_stop()
+
+                # Session 2: toggle Live back ON and speak a 3rd turn
+                await s.live_start("deepseek-live:deepseek-flash")
+                await speak_once(s)
+                f3 = await wait_agent_count(s.ws, 3)
+                await s.live_stop()
+                return f1, f2, f3
+        finally:
+            await mock_client.aclose()
+
+    f1, f2, f3 = asyncio.run(run())
+    assert f1 == ["reply 1"]
+    assert f2 == ["reply 1", "reply 2"]
+    assert f3 == ["reply 1", "reply 2", "reply 3"]

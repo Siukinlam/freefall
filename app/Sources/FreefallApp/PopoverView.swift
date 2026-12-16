@@ -53,7 +53,12 @@ struct PopoverView: View {
             Text(note).font(T.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
             Spacer(minLength: 0)
-            if failed { Button("Retry") { state.connect() }.buttonStyle(LinkButton()) }
+            if failed {
+                if note.contains("Input Monitoring") {
+                    Button("Open") { PermissionsModel.open("Privacy_ListenEvent") }.buttonStyle(LinkButton())
+                }
+                Button("Retry") { state.connect() }.buttonStyle(LinkButton())
+            }
         }
         .accessibilityElement(children: .combine)
     }
@@ -77,25 +82,30 @@ struct PopoverView: View {
     }
 
     var askField: some View {
-        HStack(spacing: 8) {
-            Button { state.listening ? state.stopListening() : state.startListening() } label: {
+        let micActive = state.live || state.listening
+        return HStack(spacing: 8) {
+            Button { state.toggleLive() } label: {
                 ZStack {
-                    Circle().fill(state.listening ? P.canopy : Color.clear)
-                    Circle().stroke(state.listening ? Color.clear : P.canopy, lineWidth: 1.2)
+                    Circle().fill(micActive ? P.canopy : Color.clear)
+                    Circle().stroke(micActive ? Color.clear : P.canopy, lineWidth: 1.2)
                     Image(systemName: "mic.fill").font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(state.listening ? .white : P.canopy)
+                        .foregroundStyle(micActive ? .white : P.canopy)
                 }
                 .frame(width: 28, height: 28)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(state.listening ? "Stop listening" : "Talk")
+            .accessibilityLabel(micActive ? "Stop Live" : "Start Live")
             TextField("Ask Freefall to do something", text: $state.draft)
                 .textFieldStyle(.plain)
                 .font(T.body)
                 .foregroundStyle(P.ink)
                 .focused($askFocused)
                 .onSubmit { state.ask(state.draft) }
-            Keycap(text: "⌃Space")
+            Button { state.toggleLive() } label: {
+                Keycap(text: state.talkShortcut)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(micActive ? "Stop Live (\(state.talkShortcut))" : "Start Live (\(state.talkShortcut))")
         }
         .padding(.leading, 6)
         .padding(.trailing, 8)

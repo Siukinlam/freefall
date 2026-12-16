@@ -21,6 +21,8 @@ LIVE_VENDORS = {
     "openai-realtime": "openai",
     "realtime": "openai",
     "openai": "openai",
+    "deepseek-live": "deepseek",
+    "deepseek": "deepseek",
     "qwen": "qwen",
     "qwen-omni": "qwen",
     "dashscope": "qwen",

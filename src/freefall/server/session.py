@@ -4,6 +4,7 @@ import asyncio
 import json
 import math
 import struct
+import sys
 import uuid
 from contextlib import AsyncExitStack
 from dataclasses import asdict
@@ -11,12 +12,14 @@ from io import BytesIO
 
 from PIL import Image
 
-from ..audio.stt import make_stt
+from ..audio.stt import make_stt, resolve_stt
 from ..brain import BrainConfig
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
+from ..config import split_spec
 from ..decide import Question, get_decider
 from ..providers import get_provider
+from ..redact import redact
 from ..tasks import TaskStore
 from ..elements import ElementStore
 from ..types import Frame
@@ -217,14 +220,25 @@ class Session:
         return self.frame_guard is not None and bool(self.frame_guard.tripped)
 
     async def listen(self, pcm):
+        stt_spec = resolve_stt(self.cfg)
         try:
-            text = await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000)
+            print(f"audio: transcribing {len(pcm)} bytes via {stt_spec}", file=sys.stderr, flush=True)
+            text = await make_stt(stt_spec, self.cfg).transcribe(pcm, 24000)
+            print(f"audio: transcript len={len(text.strip())}", file=sys.stderr, flush=True)
             if text.strip() and not self.guard_tripped():
                 await self.start(text)
+            else:
+                self.status = "Idle"
+                await self.emit("computer.label.updated", label="Idle")
+                await self.emit("say", text="Didn't catch any speech.")
         except Exception as exc:
-            self.last_error = f"{type(exc).__name__}: {exc}"[:300]  # local only, for logs and benches
+            msg = redact(str(exc))
+            print(f"audio error ({stt_spec}): {type(exc).__name__}: {msg}", file=sys.stderr, flush=True)
+            self.last_error = f"{type(exc).__name__}: {msg}"[:300]  # local only, for logs and benches
+            self.status = "Idle"
+            await self.emit("computer.label.updated", label="Idle")
             await self.emit(
-                "error", code="audio", message="Cannot transcribe or start task"
+                "error", code="audio", message=f"Cannot transcribe or start task ({msg})"[:180]
             )
 
     async def receive(self, msg):
@@ -251,12 +265,12 @@ class Session:
                             }
                         )
             case "input.audio.end":
-                if (
-                    not self.audio
-                    or self.transcription
-                    and not self.transcription.done()
-                ):
-                    raise ValueError("missing audio or busy")
+                if self.transcription and not self.transcription.done():
+                    raise ValueError("busy transcribing")
+                if not self.audio:
+                    self.status = "Idle"
+                    await self.emit("computer.label.updated", label="Idle")
+                    return
                 self.transcription = asyncio.create_task(self.listen(bytes(self.audio)))
                 self.audio.clear()
             case "input.text.append":
@@ -436,17 +450,55 @@ class Session:
         await self.label("Listening")
 
     # ------------------------------------------------------------- live mode
+    def _effective_live_provider(self, provider: str | None) -> str:
+        cfg = self.cfg
+        spec = provider or cfg.live_provider
+        spec_vendor, _ = split_spec(spec)
+        if spec_vendor in {"gemini-live", "gemini"} and not cfg.api_key("gemini"):
+            prov_vendor, prov_model = split_spec(cfg.provider)
+            if prov_vendor == "deepseek" and cfg.api_key("deepseek"):
+                return f"deepseek-live:{prov_model or 'deepseek-flash'}"
+        return spec
+
+    def _effective_grounder(self) -> str | None:
+        cfg = self.cfg
+        if not cfg.grounder:
+            return None
+        g_vendor, _ = split_spec(cfg.grounder)
+        key_vendor = {
+            "gemini-computer-use": "gemini",
+            "google": "gemini",
+            "claude": "anthropic",
+        }.get(g_vendor, g_vendor)
+        if key_vendor in {"ollama", "lmstudio", "vllm", "openai-compatible", "fake"} or cfg.api_key(key_vendor):
+            return cfg.grounder
+        p_vendor, _ = split_spec(cfg.provider)
+        if p_vendor != "fake" and (p_vendor in {"ollama", "lmstudio", "vllm", "openai-compatible"} or cfg.api_key(p_vendor)):
+            return cfg.provider
+        return None
+
     async def live_start(self, provider=None):
         from ..live import LiveAgent, ProviderGrounder, Resolver, make_backend
 
-        if self.live is not None or self.guard_tripped():
+        if self.guard_tripped():
+            return
+        if self.live is not None:
+            await self.emit("live.state", on=True, provider=self.live.backend.name, fps=self.live.backend.max_fps, audio_rate=24000)
             return
         cfg = self.cfg
-        backend = make_backend(provider or cfg.live_provider, cfg, silence_ms=cfg.live_silence_ms)
+        spec = self._effective_live_provider(provider)
+        try:
+            backend = make_backend(spec, cfg, silence_ms=cfg.live_silence_ms)
+        except Exception as exc:
+            msg = redact(str(exc))
+            self.last_error = f"{type(exc).__name__}: {msg}"[:300]
+            await self.emit("live.state", on=False, provider=spec, error=msg[:180])
+            return
         grounder = None
-        if cfg.grounder:
+        grounder_spec = self._effective_grounder()
+        if grounder_spec:
             try:
-                grounder = ProviderGrounder(cfg.grounder, cfg)
+                grounder = ProviderGrounder(grounder_spec, cfg)
             except Exception:
                 grounder = None
         ax = self.ax_query if "ax.query" in self.capabilities else None
@@ -455,10 +507,12 @@ class Session:
         agent = LiveAgent(self, backend, resolver, decider)
         try:
             await agent.start()
-        except Exception:
+        except Exception as exc:
             await backend.close()
-            await self.emit("live.state", on=False, provider=backend.name, error="cannot start the live session")
-            raise ValueError("live session failed to start")
+            msg = redact(str(exc))
+            self.last_error = f"{type(exc).__name__}: {msg}"[:300]
+            await self.emit("live.state", on=False, provider=backend.name, error=msg[:180] or "cannot start the live session")
+            return
         self.live = agent
         self.audio.clear()
         await self.emit("live.state", on=True, provider=backend.name, fps=backend.max_fps, audio_rate=24000)
@@ -467,9 +521,11 @@ class Session:
     async def live_stop(self, notify=True):
         agent, self.live = self.live, None
         if agent is not None:
+            name = getattr(getattr(agent, "backend", None), "name", "live")
+            print(f"live: stopping {name}", file=sys.stderr, flush=True)
             await agent.close()
             if notify:
-                await self.emit("live.state", on=False, provider=agent.backend.name)
+                await self.emit("live.state", on=False, provider=name)
 
     async def ax_query(self):
         """Actionable elements of the session's target app (only that app when

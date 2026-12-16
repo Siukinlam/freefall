@@ -34,6 +34,35 @@ struct TaskRecord: Identifiable, Codable, Equatable {
 
 enum ConnectionStatus: Equatable { case off, connecting, connected, unreachable(String) }
 
+enum TalkHotkeyPreset: String, CaseIterable, Identifiable {
+    case ctrlShiftSpace = "⌃⇧Space"
+    case optShiftSpace = "⌥⇧Space"
+    case cmdShiftSpace = "⌘⇧Space"
+    case ctrlSpace = "⌃Space"
+    case optSpace = "⌥Space"
+    case off = "Off"
+
+    var id: String { rawValue }
+    var label: String { self == .off ? "Talk" : rawValue }
+
+    /// True when macOS Symbolic Hotkey 60 (Control+Space input source switch) is enabled.
+    static func systemOwnsControlSpace() -> Bool {
+        guard let dict = CFPreferencesCopyAppValue("AppleSymbolicHotKeys" as CFString,
+                                                   "com.apple.symbolichotkeys" as CFString) as? [String: Any],
+              let entry = dict["60"] as? [String: Any],
+              let enabled = entry["enabled"] as? Bool, enabled,
+              let value = entry["value"] as? [String: Any],
+              let params = value["parameters"] as? [Int], params.count >= 3 else {
+            return false
+        }
+        return params[1] == 49 && (params[2] & Int(NSEvent.ModifierFlags.control.rawValue)) != 0
+    }
+
+    static var defaultPreset: TalkHotkeyPreset {
+        systemOwnsControlSpace() ? .ctrlShiftSpace : .ctrlSpace
+    }
+}
+
 /// App-wide state. Settings persist in UserDefaults, history in Application
 /// Support, API keys in the Keychain (never in files).
 final class AppState: ObservableObject {
@@ -42,10 +71,15 @@ final class AppState: ObservableObject {
     @Published var mode: InputMode {
         didSet {
             defaults.set(mode.rawValue, forKey: "mode")
-            if mode != oldValue, let active = session {
-                active.close()
-                session = nil
-                status = .off
+            if mode != oldValue {
+                if let active = session {
+                    active.close()
+                    session = nil
+                    status = .off
+                }
+                if onboarded {
+                    DispatchQueue.main.async { self.connect() }
+                }
             }
         }
     }
@@ -56,6 +90,7 @@ final class AppState: ObservableObject {
     @Published var confirmRisky: Bool { didSet { defaults.set(confirmRisky, forKey: "confirmRisky") } }
     @Published var countdown: Int { didSet { defaults.set(countdown, forKey: "countdown") } }
     @Published var showBuddy: Bool { didSet { defaults.set(showBuddy, forKey: "showBuddy"); overlay.model.visible = showBuddy } }
+    @Published var hideBuddyWhenIdle: Bool { didSet { defaults.set(hideBuddyWhenIdle, forKey: "hideBuddyWhenIdle"); overlay.model.hideWhenIdle = hideBuddyWhenIdle } }
     @Published var followCursor: Bool { didSet { defaults.set(followCursor, forKey: "followCursor"); overlay.model.followPointer = followCursor } }
     @Published var speed: Double { didSet { defaults.set(speed, forKey: "speed") } }
     @Published var letModelSeeFreefall: Bool { didSet { defaults.set(letModelSeeFreefall, forKey: "seeFreefall") } }
@@ -70,6 +105,14 @@ final class AppState: ObservableObject {
     @Published var listening = false
     @Published var live = false
     @Published var liveDetail: String?
+    @Published var talkHotkey: TalkHotkeyPreset {
+        didSet {
+            defaults.set(talkHotkey.rawValue, forKey: "talkHotkey")
+            onTalkHotkeyChanged?(talkHotkey)
+        }
+    }
+    var talkShortcut: String { talkHotkey.label }
+    var onTalkHotkeyChanged: ((TalkHotkeyPreset) -> Void)?
     @Published var liveProvider: String { didSet { defaults.set(liveProvider, forKey: "liveProvider") } }
     /// One line about the brain: who runs it, or what went wrong, in plain words.
     @Published var brainNote: String?
@@ -86,6 +129,7 @@ final class AppState: ObservableObject {
     var session: ClientSession?
     let mic = MicStreamer()
     var audioSeq: UInt32 = 0
+    var audioChunksSent = 0
     var confirmStarted: [String: Date] = [:]
 
     init() {
@@ -98,10 +142,12 @@ final class AppState: ObservableObject {
         confirmRisky = d.object(forKey: "confirmRisky") as? Bool ?? true
         countdown = d.object(forKey: "countdown") as? Int ?? 3
         showBuddy = d.object(forKey: "showBuddy") as? Bool ?? true
+        hideBuddyWhenIdle = d.object(forKey: "hideBuddyWhenIdle") as? Bool ?? true
         followCursor = d.object(forKey: "followCursor") as? Bool ?? true
         speed = d.object(forKey: "speed") as? Double ?? 0.5
         letModelSeeFreefall = d.bool(forKey: "seeFreefall")
         onboarded = d.bool(forKey: "onboarded")
+        talkHotkey = TalkHotkeyPreset(rawValue: d.string(forKey: "talkHotkey") ?? "") ?? TalkHotkeyPreset.defaultPreset
         liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"))
         autoStartBrain = d.object(forKey: "autoStartBrain") as? Bool ?? true
         tasks = HistoryStore.load()
@@ -114,11 +160,15 @@ final class AppState: ObservableObject {
         BrainLaunch.effectiveMode(requested: forcedMode ?? mode, provider: provider, driveConsent: driveConsent)
     }
 
+    var effectiveLiveProvider: String {
+        LiveProviders.forSelection(liveProvider, provider: provider, model: model)
+    }
+
     /// Keychain accounts handed to the brain we start, as environment variables
     /// of that process only: the selected provider's, the Live model's, and
     /// OpenAI's (speech-to-text, safety checker). Read only for our own brain.
     var keyAccountsForBrain: [String] {
-        BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: LiveProviders.forApp(liveProvider))
+        BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: effectiveLiveProvider)
     }
 
     /// What to say when the app uses a brain it did not start.
@@ -217,11 +267,12 @@ final class AppState: ObservableObject {
             let queued = self.pendingText
             self.pendingText.removeAll()
             queued.forEach { self.session?.sendText($0) }
-            if self.live { s.startLive(provider: LiveProviders.forApp(self.liveProvider)) }  // a reconnect keeps Live on
+            if self.live { s.startLive(provider: self.effectiveLiveProvider) }  // a reconnect keeps Live on
         }
         s.events.disconnected = { [weak self, weak s] why in
             // A session we closed on purpose (reconnect, demo) reports late; ignore it.
             guard let self, let s, self.session === s else { return }
+            self.brainNote = why
             self.status = .unreachable(why)
             self.failPending(why)
             if self.live { self.endLive(notify: false) }
@@ -232,7 +283,16 @@ final class AppState: ObservableObject {
             if !l.on && self.live { self.endLive(notify: false) }
         }
         s.events.say = { [weak self] text in self?.demoSaid = text }
-        s.events.label = { [weak self] l in self?.label = BuddyState(label: l.label) }
+        s.events.label = { [weak self] l in
+            guard let self else { return }
+            let mapped = BuddyState(label: l.label)
+            if mapped == .listening && !self.listening && !self.live {
+                self.label = .idle
+                self.overlay.model.set(state: .idle)
+            } else {
+                self.label = mapped
+            }
+        }
         s.events.task = { [weak self] t in self?.taskUpdated(t) }
         s.events.commandDone = { [weak self] c, out in self?.commandDone(c, out) }
         s.events.clock = { [weak self] c in self?.clock(c) }
@@ -240,6 +300,7 @@ final class AppState: ObservableObject {
         status = .connecting
         session = s
         s.start()
+        overlay.model.onStop = { [weak self] in self?.stop() }
     }
 
     func ask(_ text: String) {
@@ -289,10 +350,30 @@ final class AppState: ObservableObject {
 
     func stop() {
         pendingText.removeAll()  // a request still waiting for the brain is dropped too
+        if listening {
+            mic.stop()
+            listening = false
+            audioChunksSent = 0
+            overlay.model.setMicLevel(0)
+        }
+        if live {
+            endLive(notify: true)
+        }
         session?.userStop()
+        label = .idle
+        overlay.model.set(state: .idle)
     }
 
     // MARK: - Live
+
+    private var lastLiveToggle: Date = .distantPast
+
+    func toggleLive() {
+        let now = Date()
+        guard now.timeIntervalSince(lastLiveToggle) > 0.25 else { return }
+        lastLiveToggle = now
+        setLive(!live)
+    }
 
     /// Live on: the mic streams continuously to the live model, which watches
     /// the screen and acts through the same safety gate and modes.
@@ -302,9 +383,11 @@ final class AppState: ObservableObject {
         if listening { stopListening() }
         mic.onLevel = { [weak self] lv in DispatchQueue.main.async { self?.overlay.model.setMicLevel(lv) } }
         mic.onChunk = { [weak self] c in
-            guard let self, self.live else { return }
-            self.audioSeq &+= 1
-            self.session?.sendAudio(c, seq: self.audioSeq)
+            DispatchQueue.main.async {
+                guard let self, self.live else { return }
+                self.audioSeq &+= 1
+                self.session?.sendAudio(c, seq: self.audioSeq)
+            }
         }
         do { try mic.start() } catch {
             overlay.model.showError("Microphone unavailable")
@@ -312,7 +395,7 @@ final class AppState: ObservableObject {
         }
         live = true
         liveDetail = "Starting"
-        if let session, status == .connected { session.startLive(provider: LiveProviders.forApp(liveProvider)) } else if status != .connecting { connect() }
+        if let session, status == .connected { session.startLive(provider: effectiveLiveProvider) } else if status != .connecting { connect() }
         overlay.model.set(state: .listening)
     }
 
@@ -326,16 +409,20 @@ final class AppState: ObservableObject {
         overlay.model.set(state: .idle)
     }
 
-    /// Push to talk: hold ⌃Space. In Live mode the mic is already open.
+    /// Push to talk: hold talkShortcut (⌃Space or ⌥Space). In Live mode the mic is already open.
     func startListening() {
         guard !listening, !live else { return }
         if session == nil || status != .connected { connect() }
         session?.resumeInput()
+        audioChunksSent = 0
         mic.onLevel = { [weak self] lv in DispatchQueue.main.async { self?.overlay.model.setMicLevel(lv) } }
         mic.onChunk = { [weak self] c in
-            guard let self else { return }
-            self.audioSeq &+= 1
-            self.session?.sendAudio(c, seq: self.audioSeq)
+            DispatchQueue.main.async {
+                guard let self, self.listening else { return }
+                self.audioSeq &+= 1
+                self.audioChunksSent += 1
+                self.session?.sendAudio(c, seq: self.audioSeq)
+            }
         }
         do {
             try mic.start()
@@ -350,8 +437,17 @@ final class AppState: ObservableObject {
         guard listening, !live else { return }
         mic.stop()
         listening = false
-        session?.endAudio()
-        overlay.model.set(state: .thinking)
+        overlay.model.setMicLevel(0)
+        // Allow any just-dispatched mic chunk on the main queue to send before endAudio.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            guard self.audioChunksSent > 0 else {
+                self.overlay.model.set(state: .idle)
+                return
+            }
+            self.session?.endAudio()
+            self.overlay.model.set(state: .thinking)
+        }
     }
 
     // MARK: - Task bookkeeping
@@ -435,6 +531,7 @@ enum HistoryStore {
 final class PermissionsModel: ObservableObject {
     @Published var screen = CGPreflightScreenCaptureAccess()
     @Published var accessibility = AXIsProcessTrusted()
+    @Published var inputMonitoring = CGPreflightListenEventAccess()
     @Published var microphone = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     private var timer: Timer?
 
@@ -450,6 +547,7 @@ final class PermissionsModel: ObservableObject {
     func refresh() {
         screen = CGPreflightScreenCaptureAccess()
         accessibility = AXIsProcessTrusted()
+        inputMonitoring = CGPreflightListenEventAccess()
         microphone = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     }
     static func open(_ pane: String) {
@@ -466,6 +564,8 @@ final class PermissionsModel: ObservableObject {
             if !AXIsProcessTrusted() {
                 _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
             }
+        case "Privacy_ListenEvent":
+            if !CGPreflightListenEventAccess() { _ = CGRequestListenEventAccess() }
         default: break
         }
         if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") { NSWorkspace.shared.open(u) }

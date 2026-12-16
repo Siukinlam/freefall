@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import sys
 import time
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -310,6 +311,9 @@ class LiveAgent:
             self.metrics.usage.add(ev.usage)
         elif ev.kind == "error":
             self.metrics.errors.append(ev.text[:200])
+            print(f"live error ({self.backend.name}): {ev.text[:200]}", file=sys.stderr, flush=True)
+            if not ev.text.lower().startswith("deepseek tts"):
+                await s.emit("error", code="live", message=ev.text[:180])
 
     # ------------------------------------------------------------------- tools
     async def _tool(self, ev: LiveEvent) -> None:

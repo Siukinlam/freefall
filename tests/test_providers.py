@@ -99,6 +99,29 @@ def test_openrouter_and_compatible(mock, monkeypatch):
     assert "authorization" not in seen[1].headers
 
 
+def test_deepseek_stream_and_missing_key(mock, monkeypatch):
+    seen = mock(lambda r: sse([
+        {"choices": [{"delta": {"content": "click 10 "}}]},
+        {"choices": [{"delta": {"content": "20\n"}}], "usage": {"prompt_tokens": 8, "completion_tokens": 3}},
+    ]))
+    cfg = cfg_with(monkeypatch, DEEPSEEK_API_KEY="ds-key")
+    p = get_provider("deepseek:deepseek-flash", cfg)
+    assert p.name == "deepseek:deepseek-flash"
+    assert "".join(collect(p)) == "click 10 20\n"
+    body = json.loads(seen[0].content)
+    assert seen[0].url.host == "api.deepseek.com"
+    assert seen[0].url.path == "/v1/chat/completions"
+    assert seen[0].headers["authorization"] == "Bearer ds-key"
+    assert body["model"] == "deepseek-flash"
+    assert body["messages"][-1]["content"][0]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+    assert p.timing.input_tokens == 8 and p.timing.output_tokens == 3
+
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    p_missing = get_provider("deepseek:deepseek-flash", Config())
+    with pytest.raises(ProviderError, match="DEEPSEEK_API_KEY"):
+        collect(p_missing)
+
+
 def test_http_error_is_sanitized(mock, monkeypatch):
     mock(lambda r: httpx.Response(404, json={"error": {"message": "model gone", "code": 404}, "user_id": "user_secret"}))
     p = get_provider("openrouter:x/y", cfg_with(monkeypatch, OPENROUTER_API_KEY="o"))

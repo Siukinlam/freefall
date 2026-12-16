@@ -109,6 +109,9 @@ public final class VoicePlayer {
             do { try engine.start() } catch { return }
             node.play()
             started = true
+        } else if !engine.isRunning {
+            do { try engine.start() } catch { return }
+            node.play()
         }
         node.scheduleBuffer(buf)
     }

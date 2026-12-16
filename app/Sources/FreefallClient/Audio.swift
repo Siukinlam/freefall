@@ -88,9 +88,10 @@ public enum AudioLevel {
 }
 
 /// Microphone -> 24 kHz mono PCM16 chunks. Starting it opens the mic (and may
-/// prompt for permission); nothing starts it until the user holds the talk key.
+/// prompt for permission); creates a fresh AVAudioEngine on each start so
+/// repeated stop/start cycles and macOS sleep/wake always capture cleanly.
 public final class MicStreamer {
-    let engine = AVAudioEngine()
+    var engine: AVAudioEngine?
     var converter: PCMConverter?
     var chunker = PCMChunker()
     public var onChunk: ((Data) -> Void)?
@@ -103,18 +104,37 @@ public final class MicStreamer {
 
     public func start() throws {
         guard !running else { return }
-        let input = engine.inputNode
+        let eng = AVAudioEngine()
+        let input = eng.inputNode
         let fmt = input.outputFormat(forBus: 0)
-        converter = PCMConverter(from: fmt)
+        guard fmt.channelCount > 0, fmt.sampleRate > 0, let conv = PCMConverter(from: fmt) else {
+            throw NSError(domain: "Freefall.Mic", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "Microphone input format unavailable"])
+        }
+        converter = conv
+        chunker = PCMChunker()
         input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buf, _ in self?.handle(buf) }
-        try engine.start()
+        eng.prepare()
+        do {
+            try eng.start()
+        } catch {
+            input.removeTap(onBus: 0)
+            eng.stop()
+            throw error
+        }
+        engine = eng
         running = true
     }
 
     public func stop() {
         guard running else { return }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        if let eng = engine {
+            eng.inputNode.removeTap(onBus: 0)
+            eng.stop()
+            eng.reset()
+        }
+        engine = nil
+        converter = nil
         running = false
         if let tail = chunker.flush() { onChunk?(tail) }
     }
